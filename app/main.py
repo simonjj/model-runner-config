@@ -33,14 +33,84 @@ async def configure_models():
             if not model_source:
                 raise ValueError(f"No model source for '{model_name}'")
             
-            logger.info(f"Creating model '{model_name}' from '{model_source}'")
-            await client.create_model(model_source)
+            pull_performed = False
+            try:
+                existing_models = await client.list_models()
+            except Exception as list_error:
+                logger.warning(f"Unable to list models before pull: {list_error}")
+                existing_models = []
+
+            model_already_present = False
+            if isinstance(existing_models, list):
+                normalized_target = model_source.split(":")[0]
+                for entry in existing_models:
+                    tags = entry.get("tags") or []
+                    normalized_tags = [tag.split(":")[0] for tag in tags]
+                    if model_source in tags or normalized_target in normalized_tags:
+                        model_already_present = True
+                        break
+            else:
+                logger.warning(f"Unexpected models response type: {type(existing_models)}")
+
+            if model_already_present:
+                logger.info(f"Model '{model_name}' already present on runner, skipping pull")
+            else:
+                logger.info(f"Creating model '{model_name}' from '{model_source}'")
+                await client.create_model(model_source)
+                pull_performed = True
             
-            # Configure runtime flags if present
+            # Extract configuration parameters
             runtime_flags = model_spec.get("runtime_flags")
-            if runtime_flags:
-                logger.info(f"Configuring runtime flags for '{model_name}': {runtime_flags}")
-                await client.configure_model(model_source, runtime_flags)
+            context_size = model_spec.get("context_size")
+            speculative = model_spec.get("speculative")
+
+            config_performed = False
+            if runtime_flags or context_size or speculative:
+                logger.info(f"Configuring '{model_name}' with parameters:")
+                if runtime_flags:
+                    logger.info(f"  - runtime_flags: {runtime_flags}")
+                if context_size:
+                    logger.info(f"  - context_size: {context_size}")
+                if speculative:
+                    logger.info(f"  - speculative: {speculative}")
+
+                await client.configure_model(
+                    model_source,
+                    runtime_flags=runtime_flags,
+                    context_size=context_size,
+                    speculative=speculative
+                )
+                config_performed = True
+            else:
+                logger.info(f"No configuration parameters provided for '{model_name}', skipping configure call")
+
+            # Log models currently available after potential updates
+            try:
+                models_snapshot = await client.list_models()
+                if isinstance(models_snapshot, list):
+                    logger.info("Current models on model-runner:")
+                    for entry in models_snapshot:
+                        tags = entry.get("tags") or []
+                        config = entry.get("config") or {}
+                        size = config.get("size")
+                        parameters = config.get("parameters")
+                        logger.info(f"  - tags={tags}, size={size}, parameters={parameters}")
+                else:
+                    logger.warning(f"Unexpected snapshot response type: {type(models_snapshot)}")
+            except Exception as snapshot_error:
+                logger.warning(f"Unable to list models after configuration: {snapshot_error}")
+
+            if pull_performed or config_performed:
+                logger.info("Waiting 120 seconds before running test inference to allow runner to stabilize")
+                await asyncio.sleep(120)
+
+            # Run test inference
+            logger.info(f"Running test inference for '{model_name}'...")
+            test_result = await client.test_inference(model_source)
+            if test_result.get("success"):
+                logger.info(f"✅ Test inference passed: {test_result.get('response')}")
+            else:
+                logger.warning(f"⚠️ Test inference failed: {test_result.get('error')}")
             
             status = ModelStatus(
                 name=model_name,

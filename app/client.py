@@ -89,21 +89,64 @@ class ModelRunnerClient:
         retry=retry_if_exception_type((httpx.HTTPError, httpx.TimeoutException)),
         reraise=True,
     )
-    async def configure_model(self, model_name: str, runtime_flags: list):
-        """Configure a model with runtime flags."""
-        logger.info(f"Configuring model '{model_name}' with runtime flags: {runtime_flags}")
+    async def configure_model(self, model_name: str, runtime_flags: list = None, 
+                            context_size: int = None, speculative: dict = None):
+        """Configure a model with runtime flags and optional parameters."""
+        config_payload = {"model": model_name}
+        
+        if runtime_flags:
+            config_payload["runtime-flags"] = runtime_flags
+            logger.info(f"Configuring model '{model_name}' with runtime-flags: {runtime_flags}")
+        
+        if context_size:
+            config_payload["context-size"] = context_size
+            logger.info(f"Setting context-size: {context_size}")
+        
+        if speculative:
+            config_payload["speculative"] = speculative
+            logger.info(f"Setting speculative config: {speculative}")
+        
+        logger.info(f"Posting configuration to /engines/_configure")
         response = await self.client.post(
-            "/configure",
-            json={
-                "model": model_name,
-                "runtime_flags": runtime_flags,
-            },
+            "/engines/_configure",
+            json=config_payload,
             headers={"Content-Type": "application/json"},
             timeout=60.0,
         )
         response.raise_for_status()
-        logger.info(f"Model '{model_name}' configured successfully")
-        return response.json()
+        logger.info(f"Model '{model_name}' configured successfully (status: {response.status_code})")
+        return response.json() if response.text else {"status": "configured"}
+    
+    async def test_inference(self, model_name: str):
+        """Run a small test inference request to verify model is working."""
+        logger.info(f"Running test inference for model '{model_name}'...")
+        try:
+            response = await self.client.post(
+                "/engines/v1/chat/completions",
+                json={
+                    "model": model_name,
+                    "messages": [{"role": "user", "content": "Say 'OK' if you can read this."}],
+                    "max_tokens": 10,
+                },
+                headers={"Content-Type": "application/json"},
+                timeout=30.0,
+            )
+            response.raise_for_status()
+            result = response.json()
+            
+            # Extract and log the response
+            if "choices" in result and len(result["choices"]) > 0:
+                message = result["choices"][0].get("message", {})
+                content = message.get("content", "")
+                logger.info(f"✅ Test inference successful. Model response: {content}")
+                return {"success": True, "response": content}
+            else:
+                logger.warning(f"Test inference returned unexpected format: {result}")
+                return {"success": False, "error": "Unexpected response format"}
+                
+        except Exception as e:
+            logger.error(f"❌ Test inference failed: {e}")
+            return {"success": False, "error": str(e)}
     
     async def proxy_request(self, method: str, path: str, **kwargs):
         """Proxy a request to model-runner."""
